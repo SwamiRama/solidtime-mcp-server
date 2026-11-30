@@ -135,6 +135,7 @@ export function registerTimeEntryTools(
         end: z.string().optional().describe("Filter: only entries ending before this UTC datetime"),
         active: z.enum(["true", "false"]).optional().describe("Filter by active/inactive"),
         billable: z.enum(["true", "false"]).optional().describe("Filter by billable status"),
+        member_id: z.string().uuid().optional().describe("Filter by member UUID"),
         project_ids: coerceUuidArray.optional().describe("Filter by project UUIDs"),
         client_ids: coerceUuidArray.optional().describe("Filter by client UUIDs"),
         task_ids: coerceUuidArray.optional().describe("Filter by task UUIDs"),
@@ -163,6 +164,7 @@ export function registerTimeEntryTools(
       if (params.end) query.set("end", params.end);
       if (params.active) query.set("active", params.active);
       if (params.billable) query.set("billable", params.billable);
+      if (params.member_id) query.set("member_id", params.member_id);
       if (params.project_ids)
         params.project_ids.forEach((id) => query.append("filter[project_ids][]", id));
       if (params.client_ids)
@@ -381,6 +383,8 @@ export function registerTimeEntryTools(
 
 function formatTimeEntry(entry: TimeEntry): string {
   const parts: string[] = [`ID: ${entry.id}`];
+  if (entry.member_id) parts.push(`Member ID: ${entry.member_id}`);
+  if (entry.user_id) parts.push(`User ID: ${entry.user_id}`);
   if (entry.description) parts.push(`Description: ${entry.description}`);
   parts.push(`Start: ${formatDateTime(entry.start)}`);
   if (entry.end) {
