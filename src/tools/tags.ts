@@ -1,15 +1,17 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { ApiClient } from "../api-client.js";
 import { API_PATHS } from "../constants.js";
-import type { Tag, PaginatedResponse } from "../types.js";
+import type { ToolContext } from "../context.js";
+import type { Tag } from "../types.js";
 
-export function registerTagTools(server: McpServer, api: ApiClient, orgId: string) {
+export function registerTagTools(server: McpServer, ctx: ToolContext) {
+  const { api, orgId } = ctx;
+
   server.registerTool(
     "solidtime_list_tags",
     {
       title: "List Tags",
-      description: "List all tags in the organization.",
+      description: "List all tags in the organization (all pages).",
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -18,8 +20,7 @@ export function registerTagTools(server: McpServer, api: ApiClient, orgId: strin
       },
     },
     async () => {
-      const result = await api.get<PaginatedResponse<Tag>>(API_PATHS.tags(orgId));
-      const tags = result.data ?? [];
+      const tags = await api.getAllPages<Tag>(API_PATHS.tags(orgId));
       if (tags.length === 0) {
         return { content: [{ type: "text", text: "No tags found." }] };
       }
@@ -34,9 +35,9 @@ export function registerTagTools(server: McpServer, api: ApiClient, orgId: strin
     "solidtime_create_tag",
     {
       title: "Create Tag",
-      description: "Create a new tag.",
+      description: "Create a new tag. The name must be unique within the organization.",
       inputSchema: {
-        name: z.string().min(1).describe("Tag name"),
+        name: z.string().min(1).max(255).describe("Tag name"),
       },
       annotations: {
         readOnlyHint: false,
@@ -62,10 +63,10 @@ export function registerTagTools(server: McpServer, api: ApiClient, orgId: strin
     "solidtime_update_tag",
     {
       title: "Update Tag",
-      description: "Update a tag's name.",
+      description: "Rename a tag.",
       inputSchema: {
         id: z.string().uuid().describe("Tag UUID to update"),
-        name: z.string().min(1).describe("New tag name"),
+        name: z.string().min(1).max(255).describe("New tag name"),
       },
       annotations: {
         readOnlyHint: false,
@@ -86,6 +87,28 @@ export function registerTagTools(server: McpServer, api: ApiClient, orgId: strin
           },
         ],
       };
+    }
+  );
+
+  server.registerTool(
+    "solidtime_delete_tag",
+    {
+      title: "Delete Tag",
+      description:
+        "Permanently delete a tag. Fails if any time entry still uses it; remove it from those entries first. This cannot be undone.",
+      inputSchema: {
+        id: z.string().uuid().describe("Tag UUID to delete"),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async (params) => {
+      await api.delete(API_PATHS.tag(orgId, params.id));
+      return { content: [{ type: "text", text: `Tag ${params.id} deleted.` }] };
     }
   );
 }

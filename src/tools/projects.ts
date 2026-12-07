@@ -1,19 +1,29 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { ApiClient } from "../api-client.js";
 import { API_PATHS } from "../constants.js";
-import { coerceBoolean } from "../schemas.js";
+import type { ToolContext } from "../context.js";
+import { coerceBoolean, nullableUuid } from "../schemas.js";
 import { formatCurrency, formatDuration } from "../formatting.js";
-import type { Project, PaginatedResponse } from "../types.js";
+import type { Project } from "../types.js";
 
-export function registerProjectTools(server: McpServer, api: ApiClient, orgId: string) {
+const colorSchema = z
+  .string()
+  .regex(/^#[0-9a-f]{6}$/, "Color must be a lowercase hex color like #4caf50");
+
+export function registerProjectTools(server: McpServer, ctx: ToolContext) {
+  const { api, orgId } = ctx;
+
   server.registerTool(
     "solidtime_list_projects",
     {
       title: "List Projects",
-      description: "List all projects in the organization. Optionally filter by archived status.",
+      description:
+        "List all projects in the organization (all pages). By default only active (non-archived) projects are returned.",
       inputSchema: {
-        archived: z.enum(["true", "false"]).optional().describe("Filter by archived status"),
+        archived: z
+          .enum(["true", "false", "all"])
+          .optional()
+          .describe("Archived filter: false (default, active only), true (archived only) or all"),
       },
       annotations: {
         readOnlyHint: true,
@@ -25,16 +35,13 @@ export function registerProjectTools(server: McpServer, api: ApiClient, orgId: s
     async (params) => {
       const query = new URLSearchParams();
       if (params.archived) query.set("archived", params.archived);
-      const qs = query.toString();
-      const path = qs ? `${API_PATHS.projects(orgId)}?${qs}` : API_PATHS.projects(orgId);
 
-      const result = await api.get<PaginatedResponse<Project>>(path);
-      const projects = result.data ?? [];
+      const projects = await api.getAllPages<Project>(API_PATHS.projects(orgId), query);
       if (projects.length === 0) {
         return { content: [{ type: "text", text: "No projects found." }] };
       }
 
-      const lines = projects.map((p) => formatProject(p));
+      const lines = projects.map((p) => formatProject(p, ctx.currency));
       lines.unshift(`Found ${projects.length} projects:\n`);
       return { content: [{ type: "text", text: lines.join("\n\n") }] };
     }
@@ -44,22 +51,27 @@ export function registerProjectTools(server: McpServer, api: ApiClient, orgId: s
     "solidtime_create_project",
     {
       title: "Create Project",
-      description: "Create a new project.",
+      description:
+        "Create a new project. The name must be unique per client within the organization.",
       inputSchema: {
-        name: z.string().min(1).describe("Project name"),
-        color: z
-          .string()
-          .regex(/^#[0-9a-f]{6}$/)
-          .describe("Hex color, lowercase (e.g. #4caf50)"),
+        name: z.string().min(1).max(255).describe("Project name"),
+        color: colorSchema.describe("Hex color, lowercase (e.g. #4caf50)"),
         is_billable: coerceBoolean.describe("Whether time tracked to this project is billable"),
-        client_id: z.string().uuid().describe("Client UUID to assign (required)"),
+        client_id: nullableUuid
+          .optional()
+          .describe("Client UUID to assign (omit or null for a project without client)"),
         billable_rate: z
           .number()
           .int()
           .min(0)
           .optional()
-          .describe("Billable rate in cents (e.g. 15000 = EUR 150.00)"),
+          .describe(
+            "Billable rate in cents per hour, in the organization's currency (e.g. 15000 = 150.00)"
+          ),
         estimated_time: z.number().int().min(0).optional().describe("Estimated time in seconds"),
+        is_public: coerceBoolean
+          .optional()
+          .describe("Whether the project is visible to all members, not only project members"),
       },
       annotations: {
         readOnlyHint: false,
@@ -73,14 +85,21 @@ export function registerProjectTools(server: McpServer, api: ApiClient, orgId: s
         name: params.name,
         color: params.color,
         is_billable: params.is_billable,
-        client_id: params.client_id,
+        // The API requires the key to be present, null means "no client"
+        client_id: params.client_id ?? null,
       };
       if (params.billable_rate !== undefined) body.billable_rate = params.billable_rate;
       if (params.estimated_time !== undefined) body.estimated_time = params.estimated_time;
+      if (params.is_public !== undefined) body.is_public = params.is_public;
 
       const result = await api.post<{ data: Project }>(API_PATHS.projects(orgId), body);
       return {
-        content: [{ type: "text", text: `Project created.\n\n${formatProject(result.data)}` }],
+        content: [
+          {
+            type: "text",
+            text: `Project created.\n\n${formatProject(result.data, ctx.currency)}`,
+          },
+        ],
       };
     }
   );
@@ -92,22 +111,28 @@ export function registerProjectTools(server: McpServer, api: ApiClient, orgId: s
       description: "Update an existing project. Only provided fields will be changed.",
       inputSchema: {
         id: z.string().uuid().describe("Project UUID to update"),
-        name: z.string().min(1).optional().describe("New project name"),
-        color: z
-          .string()
-          .regex(/^#[0-9a-f]{6}$/)
-          .optional()
-          .describe("New hex color, lowercase (e.g. #4caf50)"),
+        name: z.string().min(1).max(255).optional().describe("New project name"),
+        color: colorSchema.optional().describe("New hex color, lowercase (e.g. #4caf50)"),
         is_billable: coerceBoolean.optional().describe("New billable status"),
         is_archived: coerceBoolean.optional().describe("Archive or unarchive"),
-        client_id: z.string().uuid().optional().describe("New client UUID"),
-        billable_rate: z.number().int().min(0).optional().describe("New billable rate in cents"),
+        is_public: coerceBoolean.optional().describe("Make the project public or private"),
+        client_id: nullableUuid
+          .optional()
+          .describe("New client UUID, or null to remove the client"),
+        billable_rate: z
+          .number()
+          .int()
+          .min(0)
+          .nullable()
+          .optional()
+          .describe("New billable rate in cents per hour, or null to remove it"),
         estimated_time: z
           .number()
           .int()
           .min(0)
+          .nullable()
           .optional()
-          .describe("New estimated time in seconds"),
+          .describe("New estimated time in seconds, or null to remove it"),
       },
       annotations: {
         readOnlyHint: false,
@@ -117,7 +142,8 @@ export function registerProjectTools(server: McpServer, api: ApiClient, orgId: s
       },
     },
     async (params) => {
-      // SolidTime API requires all fields on PUT, so fetch current state first
+      // name, color, is_billable and client_id are required on PUT, so fetch current state first.
+      // The remaining fields keep their value when omitted.
       const current = await api.get<{ data: Project }>(API_PATHS.project(orgId, params.id));
       const project = current.data;
 
@@ -125,17 +151,21 @@ export function registerProjectTools(server: McpServer, api: ApiClient, orgId: s
         name: params.name ?? project.name,
         color: params.color ?? project.color,
         is_billable: params.is_billable ?? project.is_billable,
-        client_id: params.client_id ?? project.client_id,
+        client_id: params.client_id !== undefined ? params.client_id : project.client_id,
       };
       if (params.is_archived !== undefined) body.is_archived = params.is_archived;
+      if (params.is_public !== undefined) body.is_public = params.is_public;
       if (params.billable_rate !== undefined) body.billable_rate = params.billable_rate;
-      else if (project.billable_rate !== null) body.billable_rate = project.billable_rate;
       if (params.estimated_time !== undefined) body.estimated_time = params.estimated_time;
-      else if (project.estimated_time !== null) body.estimated_time = project.estimated_time;
 
       const result = await api.put<{ data: Project }>(API_PATHS.project(orgId, params.id), body);
       return {
-        content: [{ type: "text", text: `Project updated.\n\n${formatProject(result.data)}` }],
+        content: [
+          {
+            type: "text",
+            text: `Project updated.\n\n${formatProject(result.data, ctx.currency)}`,
+          },
+        ],
       };
     }
   );
@@ -162,7 +192,7 @@ export function registerProjectTools(server: McpServer, api: ApiClient, orgId: s
   );
 }
 
-function formatProject(p: Project): string {
+function formatProject(p: Project, currency: string): string {
   const parts = [
     `ID: ${p.id}`,
     `Name: ${p.name}`,
@@ -170,7 +200,8 @@ function formatProject(p: Project): string {
     `Billable: ${p.is_billable ? "Yes" : "No"}`,
     `Archived: ${p.is_archived ? "Yes" : "No"}`,
   ];
-  if (p.billable_rate !== null) parts.push(`Rate: ${formatCurrency(p.billable_rate)}/h`);
+  if (p.is_public !== undefined) parts.push(`Public: ${p.is_public ? "Yes" : "No"}`);
+  if (p.billable_rate !== null) parts.push(`Rate: ${formatCurrency(p.billable_rate, currency)}/h`);
   if (p.client_id) parts.push(`Client ID: ${p.client_id}`);
   if (p.estimated_time !== null) parts.push(`Estimated: ${formatDuration(p.estimated_time)}`);
   if (p.spent_time > 0) parts.push(`Spent: ${formatDuration(p.spent_time)}`);

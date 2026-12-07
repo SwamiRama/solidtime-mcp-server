@@ -4,15 +4,19 @@ export interface User {
   email: string;
   timezone: string;
   week_start: string;
-  is_placeholder: boolean;
 }
 
-export interface Member {
+export interface PersonalMembership {
   id: string;
-  user_id: string;
+  organization: {
+    id: string;
+    name: string;
+    currency: string;
+  };
   role: string;
-  billable_rate: number | null;
 }
+
+export type TimeEntryType = "work" | "break";
 
 export interface TimeEntry {
   id: string;
@@ -24,21 +28,24 @@ export interface TimeEntry {
   tags: string[];
   project_id: string | null;
   task_id: string | null;
-  member_id: string;
+  organization_id: string;
   user_id: string;
+  type?: TimeEntryType;
+}
+
+export interface TimeEntryReportGroup {
+  key: string | null;
+  seconds: number;
+  cost: number | null;
+  grouped_type: string | null;
+  grouped_data: null | TimeEntryReportGroup[];
 }
 
 export interface TimeEntryReport {
-  grouped_type: string;
-  grouped_data:
-    | null
-    | {
-        key: string;
-        seconds: number;
-        cost: number;
-        grouped_type: string | null;
-        grouped_data: null | { key: string; seconds: number; cost: number }[];
-      }[];
+  grouped_type: string | null;
+  grouped_data: null | TimeEntryReportGroup[];
+  seconds: number;
+  cost: number | null;
 }
 
 export interface Project {
@@ -47,6 +54,7 @@ export interface Project {
   color: string;
   is_billable: boolean;
   is_archived: boolean;
+  is_public?: boolean;
   billable_rate: number | null;
   estimated_time: number | null;
   spent_time: number;
@@ -73,12 +81,21 @@ export interface Task {
   spent_time: number;
 }
 
+/** Page-based collection (projects, clients, tags, tasks, members). */
 export interface PaginatedResponse<T> {
   data: T[];
-  current_page?: number;
-  last_page?: number;
-  per_page?: number;
-  total?: number;
+  meta?: {
+    current_page?: number;
+    last_page?: number;
+    per_page?: number;
+    total?: number;
+  };
+}
+
+/** Offset-based collection (time entries). */
+export interface TimeEntryListResponse {
+  data: TimeEntry[];
+  meta?: { total?: number };
 }
 
 export interface ApiError {
