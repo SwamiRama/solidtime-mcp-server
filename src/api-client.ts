@@ -1,4 +1,5 @@
-import { DEFAULT_API_URL } from "./constants.js";
+import { DEFAULT_API_URL, PAGINATION } from "./constants.js";
+import type { PaginatedResponse } from "./types.js";
 
 export class SolidTimeApiError extends Error {
   constructor(
@@ -16,8 +17,14 @@ function getErrorMessage(status: number, body: unknown): string {
   switch (status) {
     case 401:
       return "Authentication failed. Verify your SOLIDTIME_API_TOKEN is valid.";
-    case 403:
-      return "Permission denied. Your token may lack access to this organization.";
+    case 403: {
+      const apiMessage = extractMessage(body);
+      return (
+        "Permission denied. Your role in this organization does not allow this action" +
+        (apiMessage ? ` (${apiMessage})` : "") +
+        ". Viewing other members' time entries requires a manager, admin or owner role."
+      );
+    }
     case 404:
       return "Resource not found. Use the list tools (e.g. solidtime_list_projects) to find valid IDs.";
     case 422:
@@ -26,8 +33,16 @@ function getErrorMessage(status: number, body: unknown): string {
       return "Rate limited. Wait a moment and try again.";
     default:
       if (status >= 500) return `SolidTime server error (${status}). Try again later.`;
-      return `API error ${status}: ${detail}`;
+      return `API error ${status}: ${extractMessage(body) ?? detail}`;
   }
+}
+
+function extractMessage(body: unknown): string | null {
+  if (typeof body === "object" && body !== null && "message" in body) {
+    const message = (body as { message: unknown }).message;
+    if (typeof message === "string" && message.length > 0) return message;
+  }
+  return null;
 }
 
 function formatValidationErrors(body: unknown): string {
@@ -109,6 +124,28 @@ export class ApiClient {
       }
       throw err;
     }
+  }
+
+  /**
+   * Fetch every page of a page-based collection (the API returns 15 items per page).
+   * `query` must not contain a `page` parameter.
+   */
+  async getAllPages<T>(path: string, query?: URLSearchParams): Promise<T[]> {
+    const items: T[] = [];
+    for (let page = 1; page <= PAGINATION.maxPages; page++) {
+      const params = new URLSearchParams(query);
+      params.set("page", String(page));
+      const response = await this.request<PaginatedResponse<T>>(
+        "GET",
+        `${path}?${params.toString()}`
+      );
+      const data = response.data ?? [];
+      items.push(...data);
+
+      const lastPage = response.meta?.last_page;
+      if (lastPage !== undefined ? page >= lastPage : data.length === 0) break;
+    }
+    return items;
   }
 
   post<T>(path: string, body: unknown): Promise<T> {

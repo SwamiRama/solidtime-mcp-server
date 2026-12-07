@@ -7,13 +7,18 @@ export function formatDuration(seconds: number): string {
   return `${seconds}s`;
 }
 
-export function formatCurrency(cents: number): string {
+export function formatCurrency(cents: number, currency: string): string {
   const amount = cents / 100;
-  return amount.toLocaleString("en-US", {
-    style: "currency",
-    currency: "EUR",
-    minimumFractionDigits: 2,
-  });
+  try {
+    return amount.toLocaleString("en-US", {
+      style: "currency",
+      currency,
+      minimumFractionDigits: 2,
+    });
+  } catch {
+    // Unknown/invalid ISO 4217 code: fall back to a plain number
+    return `${amount.toFixed(2)} ${currency}`;
+  }
 }
 
 export function formatDateTime(utcString: string): string {

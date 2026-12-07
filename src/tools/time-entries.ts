@@ -1,20 +1,108 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { ApiClient } from "../api-client.js";
-import { API_PATHS, GROUP_BY_VALUES, PAGINATION } from "../constants.js";
-import { coerceBoolean, coerceUuidArray } from "../schemas.js";
+import {
+  API_PATHS,
+  GROUP_BY_VALUES,
+  PAGINATION,
+  TAG_MATCH_TYPES,
+  TIME_ENTRY_TYPES,
+} from "../constants.js";
+import type { ToolContext } from "../context.js";
+import { coerceBoolean, coerceUuidArray, nullableUuid, utcDateTime } from "../schemas.js";
 import { formatDuration, formatCurrency, formatDateTime, nowUTC } from "../formatting.js";
-import type { TimeEntry, TimeEntryReport, PaginatedResponse } from "../types.js";
+import type {
+  TimeEntry,
+  TimeEntryListResponse,
+  TimeEntryReport,
+  TimeEntryReportGroup,
+} from "../types.js";
 
-export function registerTimeEntryTools(
-  server: McpServer,
-  api: ApiClient,
-  orgId: string,
-  getMemberId: () => string
-) {
+/** Filters shared by the list and report endpoints. */
+const sharedFilterSchema = {
+  start: utcDateTime
+    .optional()
+    .describe("Only entries starting at or after this datetime (e.g. 2026-03-01T00:00:00Z)"),
+  end: utcDateTime
+    .optional()
+    .describe("Only entries starting before this datetime (e.g. 2026-04-01T00:00:00Z)"),
+  billable: z.enum(["true", "false"]).optional().describe("Filter by billable status"),
+  type: z.enum(TIME_ENTRY_TYPES).optional().describe("Filter by entry type: work or break"),
+  project_ids: coerceUuidArray.optional().describe("Filter by project UUIDs (OR combined)"),
+  client_ids: coerceUuidArray.optional().describe("Filter by client UUIDs (OR combined)"),
+  task_ids: coerceUuidArray.optional().describe("Filter by task UUIDs (OR combined)"),
+  tag_ids: coerceUuidArray.optional().describe("Filter by tag UUIDs"),
+  tag_match_type: z
+    .enum(TAG_MATCH_TYPES)
+    .optional()
+    .describe(
+      "How tag_ids is applied: contains (default, entries having any of the tags) or not_contains (entries having none of them)"
+    ),
+  member_ids: coerceUuidArray
+    .optional()
+    .describe(
+      "Filter by member UUIDs. Implies all_members. Requires manager/admin/owner role unless it is only your own member ID"
+    ),
+  all_members: coerceBoolean
+    .optional()
+    .describe(
+      "Include time entries of every member instead of only yours (default false). Requires manager/admin/owner role"
+    ),
+};
+
+type SharedFilters = {
+  start?: string;
+  end?: string;
+  billable?: "true" | "false";
+  type?: (typeof TIME_ENTRY_TYPES)[number];
+  project_ids?: string[];
+  client_ids?: string[];
+  task_ids?: string[];
+  tag_ids?: string[];
+  tag_match_type?: (typeof TAG_MATCH_TYPES)[number];
+  member_ids?: string[];
+  all_members?: boolean;
+};
+
+function appendArray(query: URLSearchParams, key: string, values: string[] | undefined) {
+  values?.forEach((value) => query.append(`${key}[]`, value));
+}
+
+/** Build the query string for the shared filters. Array filters use `key[]=value`. */
+function buildFilterQuery(params: SharedFilters, memberId: string): URLSearchParams {
+  const query = new URLSearchParams();
+  if (params.start) query.set("start", params.start);
+  if (params.end) query.set("end", params.end);
+  if (params.billable) query.set("billable", params.billable);
+  if (params.type) query.set("type", params.type);
+  appendArray(query, "project_ids", params.project_ids);
+  appendArray(query, "client_ids", params.client_ids);
+  appendArray(query, "task_ids", params.task_ids);
+  appendArray(query, "tag_ids", params.tag_ids);
+  if (params.tag_match_type) query.set("tag_match_type", params.tag_match_type);
+
+  // Without member_id the API returns every member's entries (and needs time-entries:view:all),
+  // so scope to the authenticated member unless the caller explicitly asks for more.
+  if (params.member_ids && params.member_ids.length > 0) {
+    appendArray(query, "member_ids", params.member_ids);
+  } else if (!params.all_members) {
+    query.set("member_id", memberId);
+  }
+  return query;
+}
+
+export function registerTimeEntryTools(server: McpServer, ctx: ToolContext) {
+  const { api, orgId } = ctx;
+
   async function getActiveTimer(): Promise<TimeEntry | null> {
     const response = await api.getOrNull<{ data: TimeEntry }>(API_PATHS.activeTimer);
     return response?.data ?? null;
+  }
+
+  function otherOrgNotice(entry: TimeEntry): string {
+    return (
+      `The running timer belongs to another organization (${entry.organization_id}), ` +
+      `not the configured one (${orgId}). Stop it from SolidTime or from an MCP server configured for that organization.`
+    );
   }
 
   // --- Get Active Timer ---
@@ -22,7 +110,8 @@ export function registerTimeEntryTools(
     "solidtime_get_active_timer",
     {
       title: "Get Active Timer",
-      description: "Get the currently running timer, or null if no timer is active.",
+      description:
+        "Get the currently running timer of the authenticated user, or report that none is active.",
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -35,7 +124,11 @@ export function registerTimeEntryTools(
       if (!entry) {
         return { content: [{ type: "text", text: "No active timer." }] };
       }
-      return { content: [{ type: "text", text: formatTimeEntry(entry) }] };
+      const notice =
+        entry.organization_id && entry.organization_id !== orgId
+          ? `\n\nNote: ${otherOrgNotice(entry)}`
+          : "";
+      return { content: [{ type: "text", text: formatTimeEntry(entry) + notice }] };
     }
   );
 
@@ -45,13 +138,27 @@ export function registerTimeEntryTools(
     {
       title: "Start Timer",
       description:
-        "Start a new running timer. Checks for an existing active timer first. Use solidtime_stop_timer to stop it later.",
+        "Start a new running timer. Checks for an existing active timer first (only one can run at a time, across all organizations). Use solidtime_stop_timer to stop it later.",
       inputSchema: {
         project_id: z.string().uuid().optional().describe("Project UUID"),
-        task_id: z.string().uuid().optional().describe("Task UUID"),
+        task_id: z
+          .string()
+          .uuid()
+          .optional()
+          .describe("Task UUID (requires project_id of the task's project)"),
         description: z.string().max(5000).optional().describe("What you're working on"),
-        billable: coerceBoolean.optional().describe("Whether this time is billable"),
+        billable: coerceBoolean
+          .optional()
+          .describe(
+            "Whether this time is billable (default false; it is not derived from the project)"
+          ),
         tag_ids: coerceUuidArray.optional().describe("Array of tag UUIDs to attach"),
+        type: z
+          .enum(TIME_ENTRY_TYPES)
+          .optional()
+          .describe(
+            "work (default) or break. Breaks cannot have project, task, tags or be billable, and must be enabled for the organization"
+          ),
       },
       annotations: {
         readOnlyHint: false,
@@ -63,18 +170,22 @@ export function registerTimeEntryTools(
     async (params) => {
       const existing = await getActiveTimer();
       if (existing) {
+        const where =
+          existing.organization_id && existing.organization_id !== orgId
+            ? ` in another organization (${existing.organization_id})`
+            : "";
         return {
           content: [
             {
               type: "text",
-              text: `A timer is already running (started ${formatDateTime(existing.start)}). Stop it first with solidtime_stop_timer.\n\n${formatTimeEntry(existing)}`,
+              text: `A timer is already running${where} (started ${formatDateTime(existing.start)}). Stop it first with solidtime_stop_timer.\n\n${formatTimeEntry(existing)}`,
             },
           ],
         };
       }
 
       const body: Record<string, unknown> = {
-        member_id: getMemberId(),
+        member_id: ctx.memberId,
         start: nowUTC(),
         billable: params.billable ?? false,
       };
@@ -82,6 +193,7 @@ export function registerTimeEntryTools(
       if (params.task_id) body.task_id = params.task_id;
       if (params.description) body.description = params.description;
       if (params.tag_ids) body.tags = params.tag_ids;
+      if (params.type) body.type = params.type;
 
       const result = await api.post<{ data: TimeEntry }>(API_PATHS.timeEntries(orgId), body);
       return {
@@ -95,7 +207,7 @@ export function registerTimeEntryTools(
     "solidtime_stop_timer",
     {
       title: "Stop Timer",
-      description: "Stop the currently running timer by setting end time to now.",
+      description: "Stop the currently running timer by setting its end time to now.",
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -107,6 +219,13 @@ export function registerTimeEntryTools(
       const existing = await getActiveTimer();
       if (!existing) {
         return { content: [{ type: "text", text: "No active timer to stop." }] };
+      }
+      if (existing.organization_id && existing.organization_id !== orgId) {
+        return {
+          content: [
+            { type: "text", text: `${otherOrgNotice(existing)}\n\n${formatTimeEntry(existing)}` },
+          ],
+        };
       }
 
       const result = await api.put<{ data: TimeEntry }>(API_PATHS.timeEntry(orgId, existing.id), {
@@ -124,21 +243,13 @@ export function registerTimeEntryTools(
     {
       title: "List Time Entries",
       description:
-        "List time entries with optional filters. Returns newest first. Use limit/offset for pagination.",
+        "List time entries with optional filters, newest first. By default only your own entries are returned; set all_members=true or member_ids to see other members (manager/admin/owner only). Use limit/offset for pagination.",
       inputSchema: {
-        start: z
-          .string()
+        ...sharedFilterSchema,
+        active: z
+          .enum(["true", "false"])
           .optional()
-          .describe(
-            "Filter: only entries starting after this UTC datetime (e.g. 2026-03-01T00:00:00Z)"
-          ),
-        end: z.string().optional().describe("Filter: only entries ending before this UTC datetime"),
-        active: z.enum(["true", "false"]).optional().describe("Filter by active/inactive"),
-        billable: z.enum(["true", "false"]).optional().describe("Filter by billable status"),
-        project_ids: coerceUuidArray.optional().describe("Filter by project UUIDs"),
-        client_ids: coerceUuidArray.optional().describe("Filter by client UUIDs"),
-        task_ids: coerceUuidArray.optional().describe("Filter by task UUIDs"),
-        tag_ids: coerceUuidArray.optional().describe("Filter by tag UUIDs"),
+          .describe("Filter by running (true) or finished (false)"),
         limit: z
           .number()
           .int()
@@ -158,17 +269,8 @@ export function registerTimeEntryTools(
       },
     },
     async (params) => {
-      const query = new URLSearchParams();
-      if (params.start) query.set("start", params.start);
-      if (params.end) query.set("end", params.end);
+      const query = buildFilterQuery(params, ctx.memberId);
       if (params.active) query.set("active", params.active);
-      if (params.billable) query.set("billable", params.billable);
-      if (params.project_ids)
-        params.project_ids.forEach((id) => query.append("filter[project_ids][]", id));
-      if (params.client_ids)
-        params.client_ids.forEach((id) => query.append("filter[client_ids][]", id));
-      if (params.task_ids) params.task_ids.forEach((id) => query.append("filter[task_ids][]", id));
-      if (params.tag_ids) params.tag_ids.forEach((id) => query.append("filter[tag_ids][]", id));
 
       const limit = params.limit ?? PAGINATION.defaultLimit;
       const offset = params.offset ?? 0;
@@ -176,21 +278,28 @@ export function registerTimeEntryTools(
       query.set("offset", String(offset));
 
       const path = `${API_PATHS.timeEntries(orgId)}?${query.toString()}`;
-      const result = await api.get<PaginatedResponse<TimeEntry>>(path);
+      const result = await api.get<TimeEntryListResponse>(path);
 
       const entries = result.data ?? [];
       if (entries.length === 0) {
         return { content: [{ type: "text", text: "No time entries found." }] };
       }
 
-      const hasMore = entries.length === limit;
-      const lines = entries.map((e, i) => `${i + 1 + offset}. ${formatTimeEntry(e)}`);
+      const total = result.meta?.total;
+      const shownUntil = offset + entries.length;
+      const hasMore = total !== undefined ? shownUntil < total : entries.length === limit;
+
+      const header =
+        total !== undefined
+          ? `Showing ${offset + 1}-${shownUntil} of ${total} time entries:\n`
+          : `Found ${entries.length} time entries:\n`;
+      const lines = entries.map((e, i) => `${i + 1 + offset}. ${formatTimeEntry(e)}\n`);
+      lines.unshift(header);
       if (hasMore) {
         lines.push(
-          `\n--- Showing ${entries.length} entries. Use offset=${offset + limit} to see more. ---`
+          `--- More entries available. Use offset=${shownUntil} to see the next page. ---`
         );
       }
-      lines.unshift(`Found ${entries.length} time entries:\n`);
 
       return { content: [{ type: "text", text: lines.join("\n") }] };
     }
@@ -204,15 +313,27 @@ export function registerTimeEntryTools(
       description:
         "Create a completed time entry with start and end times. For running timers, use solidtime_start_timer instead.",
       inputSchema: {
-        start: z.string().describe("Start time in UTC (e.g. 2026-03-03T09:00:00Z)"),
-        end: z.string().describe("End time in UTC (e.g. 2026-03-03T10:30:00Z)"),
+        start: utcDateTime.describe("Start time with timezone (e.g. 2026-03-03T09:00:00Z)"),
+        end: utcDateTime.describe("End time with timezone (e.g. 2026-03-03T10:30:00Z)"),
         project_id: z.string().uuid().optional().describe("Project UUID"),
-        task_id: z.string().uuid().optional().describe("Task UUID"),
+        task_id: z
+          .string()
+          .uuid()
+          .optional()
+          .describe("Task UUID (requires project_id of the task's project)"),
         description: z.string().max(5000).optional().describe("What was done"),
         billable: coerceBoolean
           .optional()
-          .describe("Whether this time is billable (default false)"),
+          .describe(
+            "Whether this time is billable (default false; it is not derived from the project)"
+          ),
         tag_ids: coerceUuidArray.optional().describe("Array of tag UUIDs to attach"),
+        type: z
+          .enum(TIME_ENTRY_TYPES)
+          .optional()
+          .describe(
+            "work (default) or break. Breaks cannot have project, task, tags or be billable"
+          ),
       },
       annotations: {
         readOnlyHint: false,
@@ -223,7 +344,7 @@ export function registerTimeEntryTools(
     },
     async (params) => {
       const body: Record<string, unknown> = {
-        member_id: getMemberId(),
+        member_id: ctx.memberId,
         start: params.start,
         end: params.end,
         billable: params.billable ?? false,
@@ -232,6 +353,7 @@ export function registerTimeEntryTools(
       if (params.task_id) body.task_id = params.task_id;
       if (params.description) body.description = params.description;
       if (params.tag_ids) body.tags = params.tag_ids;
+      if (params.type) body.type = params.type;
 
       const result = await api.post<{ data: TimeEntry }>(API_PATHS.timeEntries(orgId), body);
       return {
@@ -248,16 +370,16 @@ export function registerTimeEntryTools(
       description: "Update an existing time entry. Only provided fields will be changed.",
       inputSchema: {
         id: z.string().uuid().describe("Time entry UUID to update"),
-        start: z.string().optional().describe("New start time in UTC"),
-        end: z.string().optional().describe("New end time in UTC"),
-        project_id: z.string().uuid().optional().describe("New project UUID"),
-        task_id: z.string().uuid().optional().describe("New task UUID"),
+        start: utcDateTime.optional().describe("New start time with timezone"),
+        end: utcDateTime.optional().describe("New end time with timezone"),
+        project_id: nullableUuid
+          .optional()
+          .describe("New project UUID, or null to remove the project"),
+        task_id: nullableUuid.optional().describe("New task UUID, or null to remove the task"),
         description: z.string().max(5000).optional().describe("New description"),
         billable: coerceBoolean.optional().describe("New billable status"),
-        tag_ids: z
-          .array(z.string().uuid())
-          .optional()
-          .describe("New tag UUIDs (replaces existing tags)"),
+        tag_ids: coerceUuidArray.optional().describe("New tag UUIDs (replaces existing tags)"),
+        type: z.enum(TIME_ENTRY_TYPES).optional().describe("Change entry type: work or break"),
       },
       annotations: {
         readOnlyHint: false,
@@ -275,6 +397,7 @@ export function registerTimeEntryTools(
       if (params.description !== undefined) body.description = params.description;
       if (params.billable !== undefined) body.billable = params.billable;
       if (params.tag_ids !== undefined) body.tags = params.tag_ids;
+      if (params.type !== undefined) body.type = params.type;
 
       const result = await api.put<{ data: TimeEntry }>(
         API_PATHS.timeEntry(orgId, params.id),
@@ -314,20 +437,11 @@ export function registerTimeEntryTools(
     {
       title: "Time Entry Report",
       description:
-        "Get aggregated time entry data grouped by a dimension (day, week, month, year, project, client, task, user, billable, description, tag). Optionally add a sub-grouping.",
+        "Get aggregated time (and cost, if you may see billable rates) grouped by a dimension (day, week, month, year, project, client, task, user, billable, description, tag, type), with an optional sub-grouping. Group keys are IDs; resolve them with the list tools. By default only your own entries are included; set all_members=true or member_ids for team reports (manager/admin/owner only).",
       inputSchema: {
         group_by: z.enum(GROUP_BY_VALUES).describe("Primary grouping dimension"),
         sub_group: z.enum(GROUP_BY_VALUES).optional().describe("Secondary grouping dimension"),
-        start: z
-          .string()
-          .optional()
-          .describe("Filter: only entries starting after this UTC datetime"),
-        end: z.string().optional().describe("Filter: only entries ending before this UTC datetime"),
-        project_ids: coerceUuidArray.optional().describe("Filter by project UUIDs"),
-        client_ids: coerceUuidArray.optional().describe("Filter by client UUIDs"),
-        billable: z.enum(["true", "false"]).optional().describe("Filter by billable status"),
-        tag_ids: coerceUuidArray.optional().describe("Filter by tag UUIDs"),
-        member_ids: coerceUuidArray.optional().describe("Filter by member UUIDs"),
+        ...sharedFilterSchema,
       },
       annotations: {
         readOnlyHint: true,
@@ -337,19 +451,9 @@ export function registerTimeEntryTools(
       },
     },
     async (params) => {
-      const query = new URLSearchParams();
+      const query = buildFilterQuery(params, ctx.memberId);
       query.set("group", params.group_by);
       if (params.sub_group) query.set("sub_group", params.sub_group);
-      if (params.start) query.set("start", params.start);
-      if (params.end) query.set("end", params.end);
-      if (params.billable) query.set("billable", params.billable);
-      if (params.project_ids)
-        params.project_ids.forEach((id) => query.append("filter[project_ids][]", id));
-      if (params.client_ids)
-        params.client_ids.forEach((id) => query.append("filter[client_ids][]", id));
-      if (params.tag_ids) params.tag_ids.forEach((id) => query.append("filter[tag_ids][]", id));
-      if (params.member_ids)
-        params.member_ids.forEach((id) => query.append("filter[member_ids][]", id));
 
       const path = `${API_PATHS.timeEntryReport(orgId)}?${query.toString()}`;
       const response = await api.get<{ data: TimeEntryReport }>(path);
@@ -359,18 +463,19 @@ export function registerTimeEntryTools(
         return { content: [{ type: "text", text: "No data for this report." }] };
       }
 
-      const lines = [`Report grouped by: ${result.grouped_type}\n`];
-      for (const group of result.grouped_data) {
-        const duration = formatDuration(group.seconds);
-        const cost = group.cost > 0 ? ` (${formatCurrency(group.cost)})` : "";
-        lines.push(`${group.key}: ${duration}${cost}`);
+      const formatGroup = (group: TimeEntryReportGroup, indent: string) => {
+        const key = group.key ?? "(none)";
+        return `${indent}${key}: ${formatDuration(group.seconds)}${formatCost(group.cost)}`;
+      };
+      const formatCost = (cost: number | null) =>
+        cost !== null && cost > 0 ? ` (${formatCurrency(cost, ctx.currency)})` : "";
 
-        if (group.grouped_data) {
-          for (const sub of group.grouped_data) {
-            const subDuration = formatDuration(sub.seconds);
-            const subCost = sub.cost > 0 ? ` (${formatCurrency(sub.cost)})` : "";
-            lines.push(`  ${sub.key}: ${subDuration}${subCost}`);
-          }
+      const lines = [`Report grouped by: ${result.grouped_type ?? params.group_by}`];
+      lines.push(`Total: ${formatDuration(result.seconds)}${formatCost(result.cost)}\n`);
+      for (const group of result.grouped_data) {
+        lines.push(formatGroup(group, ""));
+        for (const sub of group.grouped_data ?? []) {
+          lines.push(formatGroup(sub, "  "));
         }
       }
 
@@ -381,15 +486,17 @@ export function registerTimeEntryTools(
 
 function formatTimeEntry(entry: TimeEntry): string {
   const parts: string[] = [`ID: ${entry.id}`];
+  if (entry.type === "break") parts.push("Type: break");
   if (entry.description) parts.push(`Description: ${entry.description}`);
   parts.push(`Start: ${formatDateTime(entry.start)}`);
   if (entry.end) {
     parts.push(`End: ${formatDateTime(entry.end)}`);
+    if (entry.duration !== null && entry.duration !== undefined) {
+      parts.push(`Duration: ${formatDuration(entry.duration)}`);
+    }
   } else {
-    parts.push("Status: RUNNING");
-  }
-  if (entry.duration !== null && entry.duration !== undefined) {
-    parts.push(`Duration: ${formatDuration(entry.duration)}`);
+    const elapsed = Math.max(0, Math.floor((Date.now() - Date.parse(entry.start)) / 1000));
+    parts.push(`Status: RUNNING (${formatDuration(elapsed)} so far)`);
   }
   parts.push(`Billable: ${entry.billable ? "Yes" : "No"}`);
   if (entry.project_id) parts.push(`Project ID: ${entry.project_id}`);
